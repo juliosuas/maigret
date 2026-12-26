@@ -33,6 +33,43 @@ def dns_resolver_from_args(args) -> str:
     return getattr(args, "dns_resolver", None) or DEFAULT_DNS_RESOLVER
 
 
+class _CompareResponse(tuple):
+    """(html, status) pair that also carries the fallback checker's CheckError.
+
+    It unpacks exactly like the plain tuple callers and tests expect, so the
+    reason a fallback request failed can travel up to the dialog message.
+    """
+
+    error = None
+
+    def __new__(cls, html, status, error=None):
+        response = super().__new__(cls, (html, status))
+        response.error = error
+        return response
+
+
+def _describe_check_error(error) -> str:
+    """Render a CheckError as "type: desc", skipping an empty part."""
+    if not error:
+        return ""
+    parts = [str(part) for part in (error.type, error.desc) if part]
+    return ": ".join(parts)
+
+
+def _failed_response_message(*responses) -> str:
+    """Explain a failed submit fetch, naming each distinct fallback error."""
+    failure = "Failed to retrieve HTTP response"
+    reasons: List[str] = []
+    for response in responses:
+        if response[0] is None:
+            reason = _describe_check_error(getattr(response, "error", None))
+            if reason and reason not in reasons:
+                reasons.append(reason)
+    if reasons:
+        failure = f"{failure}: {'; '.join(reasons)}"
+    return failure
+
+
 class Submitter:
     HEADERS = {
         "User-Agent": get_random_user_agent(),
@@ -152,7 +189,11 @@ class Submitter:
 
         session = session or self.session
         resp_text, _ = await self.get_html_response_to_compare(
-            url_exists, session, follow_redirects, headers
+            url_exists,
+            session,
+            follow_redirects,
+            headers,
+            timeout=self.request_timeout(),
         )
 
         for engine in self.db.engines:
@@ -289,7 +330,7 @@ class Submitter:
         )
         html_response, status, err = await checker.check()
         if status == 0 or err:
-            return None, status
+            return _CompareResponse(None, status, err)
         return html_response, status
 
     async def check_features_manually(
@@ -332,8 +373,9 @@ class Submitter:
         # everything that runs later holding a dead session.
         close_session = session is not None
         session = session or self.session
+        timeout = self.request_timeout()
         try:
-            first_html_response, first_status = await self.get_html_response_to_compare(
+            first_response = await self.get_html_response_to_compare(
                 url_exists,
                 session=session,
                 redirects=follow_redirects,
@@ -342,8 +384,10 @@ class Submitter:
                 proxy=proxy,
                 cookie_file=cookie_file,
                 dns_resolver=dns_resolver,
+                timeout=timeout,
             )
-            second_html_response, second_status = await self.get_html_response_to_compare(
+            first_html_response, first_status = first_response
+            second_response = await self.get_html_response_to_compare(
                 url_of_non_existing_account,
                 session=session,
                 redirects=follow_redirects,
@@ -352,7 +396,9 @@ class Submitter:
                 proxy=proxy,
                 cookie_file=cookie_file,
                 dns_resolver=dns_resolver,
+                timeout=timeout,
             )
+            second_html_response, second_status = second_response
         except Exception as e:
             self.logger.error(
                 f"Error while getting HTTP response for username {username}: {e}",
@@ -367,7 +413,7 @@ class Submitter:
             return (
                 None,
                 None,
-                "Failed to retrieve HTTP response",
+                _failed_response_message(first_response, second_response),
                 random_username,
                 first_status,
                 second_status,

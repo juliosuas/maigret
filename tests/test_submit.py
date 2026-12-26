@@ -3,6 +3,7 @@ import re
 
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
+from maigret.errors import CheckError
 from maigret.submit import Submitter
 from aiohttp import ClientSession
 from maigret.sites import MaigretDatabase, MaigretSite
@@ -1161,3 +1162,213 @@ async def test_dialog_aborts_on_no_at_existing_site_prompt(tmp_path, monkeypatch
         await submitter.close()
 
     assert result is False
+
+
+def _submitter_with_timeout(timeout):
+    args = type(
+        "Args",
+        (object,),
+        {"proxy": None, "cookie_file": None, "verbose": False, "timeout": timeout},
+    )()
+    settings = MagicMock()
+    settings.timeout = 30
+    return Submitter(
+        MaigretDatabase(), settings, logging.getLogger("test_logger"), args
+    )
+
+
+class _BrokenSession:
+    """Session whose requests fail, so submit falls back to SimpleAiohttpChecker."""
+
+    def get(self, *args, **kwargs):
+        raise ConnectionError("session request failed")
+
+    async def close(self):
+        pass
+
+
+def _fake_checker(results, prepared):
+    """SimpleAiohttpChecker stand-in: records prepare() kwargs, yields results."""
+    queue = list(results)
+
+    class Checker:
+        def __init__(self, **kwargs):
+            pass
+
+        def prepare(self, **kwargs):
+            prepared.append(kwargs)
+
+        async def check(self):
+            return queue.pop(0)
+
+    return Checker
+
+
+@pytest.mark.asyncio
+async def test_check_features_manually_fallback_honours_timeout(monkeypatch):
+    from maigret import submit as submit_module
+
+    submitter = _submitter_with_timeout(7)
+    prepared: list = []
+    monkeypatch.setattr(
+        submit_module,
+        "SimpleAiohttpChecker",
+        _fake_checker([("<html>alice</html>", 200, None)] * 2, prepared),
+    )
+    try:
+        await submitter.check_features_manually(
+            username="alice",
+            url_exists="https://example.com/u/alice",
+            session=_BrokenSession(),
+        )
+    finally:
+        await submitter.close()
+
+    assert [kwargs["timeout"] for kwargs in prepared] == [7, 7]
+
+
+@pytest.mark.asyncio
+async def test_detect_known_engine_fallback_honours_timeout(monkeypatch):
+    from maigret import submit as submit_module
+
+    submitter = _submitter_with_timeout(5)
+    prepared: list = []
+    monkeypatch.setattr(
+        submit_module,
+        "SimpleAiohttpChecker",
+        _fake_checker([("<html>page</html>", 200, None)], prepared),
+    )
+    try:
+        await submitter.detect_known_engine(
+            "https://example.com/u/alice",
+            "https://example.com/",
+            session=_BrokenSession(),
+            follow_redirects=False,
+            headers=None,
+        )
+    finally:
+        await submitter.close()
+
+    assert [kwargs["timeout"] for kwargs in prepared] == [5]
+
+
+@pytest.mark.asyncio
+async def test_fallback_without_timeout_keeps_the_default(monkeypatch):
+    from maigret import submit as submit_module
+
+    prepared: list = []
+    monkeypatch.setattr(
+        submit_module,
+        "SimpleAiohttpChecker",
+        _fake_checker([("<html>page</html>", 200, None)], prepared),
+    )
+    html, status = await Submitter.get_html_response_to_compare(
+        "https://example.com/u/alice",
+        session=_BrokenSession(),  # type: ignore[arg-type]
+    )
+
+    assert (html, status) == ("<html>page</html>", 200)
+    assert [kwargs["timeout"] for kwargs in prepared] == [30]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error,expected",
+    [
+        (
+            CheckError("SSL", "certificate verify failed"),
+            "Failed to retrieve HTTP response: SSL: certificate verify failed",
+        ),
+        (
+            CheckError("Proxy", "Cannot connect to proxy"),
+            "Failed to retrieve HTTP response: Proxy: Cannot connect to proxy",
+        ),
+        (
+            CheckError("Request timeout"),
+            "Failed to retrieve HTTP response: Request timeout",
+        ),
+        (
+            CheckError("Request timeout", None),
+            "Failed to retrieve HTTP response: Request timeout",
+        ),
+    ],
+)
+async def test_check_features_manually_reports_fallback_error(
+    monkeypatch, error, expected
+):
+    from maigret import submit as submit_module
+
+    submitter = _submitter_with_timeout(7)
+    monkeypatch.setattr(
+        submit_module,
+        "SimpleAiohttpChecker",
+        _fake_checker([(None, 0, error)] * 2, []),
+    )
+    try:
+        result = await submitter.check_features_manually(
+            username="alice",
+            url_exists="https://example.com/u/alice",
+            session=_BrokenSession(),
+        )
+    finally:
+        await submitter.close()
+
+    assert result[0] is None and result[1] is None
+    assert result[2] == expected
+    assert "None" not in result[2]
+
+
+@pytest.mark.asyncio
+async def test_check_features_manually_reports_each_distinct_fallback_error(
+    monkeypatch,
+):
+    from maigret import submit as submit_module
+
+    submitter = _submitter_with_timeout(7)
+    monkeypatch.setattr(
+        submit_module,
+        "SimpleAiohttpChecker",
+        _fake_checker(
+            [
+                (None, 0, CheckError("SSL", "bad certificate")),
+                (None, 0, CheckError("Proxy", "proxy refused")),
+            ],
+            [],
+        ),
+    )
+    try:
+        result = await submitter.check_features_manually(
+            username="alice",
+            url_exists="https://example.com/u/alice",
+            session=_BrokenSession(),
+        )
+    finally:
+        await submitter.close()
+
+    assert result[2] == (
+        "Failed to retrieve HTTP response: SSL: bad certificate; Proxy: proxy refused"
+    )
+
+
+@pytest.mark.asyncio
+async def test_check_features_manually_failure_without_checker_error_is_unchanged(
+    monkeypatch,
+):
+    from maigret import submit as submit_module
+
+    submitter = _submitter_with_timeout(7)
+    monkeypatch.setattr(
+        submit_module,
+        "SimpleAiohttpChecker",
+        _fake_checker([(None, 0, None)] * 2, []),
+    )
+    try:
+        result = await submitter.check_features_manually(
+            username="alice",
+            url_exists="https://example.com/u/alice",
+            session=_BrokenSession(),
+        )
+    finally:
+        await submitter.close()
+
+    assert result[2] == "Failed to retrieve HTTP response"
